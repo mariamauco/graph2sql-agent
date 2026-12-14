@@ -7,6 +7,12 @@ from config import settings
 from services.aliases_map import DB_ALIASES
 from services.db_service import extract_schema, provide_working
 from .graph_client import run_cypher_http
+from .graph_embeddings import (
+	column_embedding_text, embedding_properties, safe_sample_values, save_embedding_properties,
+	table_embedding_text, vector_index_name, verified_query_embedding_text,
+)
+
+VECTOR_LABELS = ("Table", "Column", "VerifiedQuery")
 
 
 def create_schema_index():
@@ -46,16 +52,14 @@ def upsert_table(db_name, table):
 		{
 			"id": f"{db_name}.{table_name}", "db_name": db_name, "name": table_name,
 			"aliases": get_aliases(table_name), "row_count": table.get("row_count", 0),
-			"ddl_summary": table.get("ddl_summary", ""),
+			"ddl_summary": table.get("description") or table.get("ddl_summary", ""),
 		},
 	)
 
 
 def upsert_column(db_name, table_name, column):
 	# The SQLite profiler omits sensitive samples; enforce it again here.
-	samples = [] if re.search(
-		r"password|secret|token|ssn|email|phone|address", column["name"], re.I
-	) else column.get("sample_values", [])
+	samples = safe_sample_values(column)
 	return run_cypher_http(
 		"MERGE (c:Column {id: $id}) SET c.db_name = $db_name, c.table_name = $table_name, "
 		"c.name = $name, c.data_type = $data_type, c.is_pk = $is_pk, "
@@ -73,6 +77,53 @@ def upsert_column(db_name, table_name, column):
 			"table_id": f"{db_name}.{table_name}",
 		},
 	)
+
+
+def _drop_stale_vector_indexes():
+	wanted = {vector_index_name(label) for label in VECTOR_LABELS}
+	indexes = run_cypher_http("SHOW VECTOR INDEXES YIELD name RETURN name")
+	for row in indexes:
+		name = row["name"]
+		if name.startswith(("table_embedding_", "column_embedding_", "verifiedquery_embedding_")) and name not in wanted:
+			run_cypher_http("DROP INDEX $name IF EXISTS", {"name": name})
+
+
+def create_vector_indexes():
+	for label in VECTOR_LABELS:
+		index_name = vector_index_name(label)
+		run_cypher_http(
+			f"CYPHER 25 CREATE VECTOR INDEX {index_name} IF NOT EXISTS "
+		f"FOR (n:{label}) ON n.embedding WITH [n.db_name] "
+			"OPTIONS {indexConfig: {`vector.dimensions`: $dimensions, "
+			"`vector.similarity_function`: 'cosine'}}",
+			{"dimensions": settings.embedding_dimensions},
+		)
+	run_cypher_http("CALL db.awaitIndexes(300)")
+
+
+def _refresh_embeddings():
+	tables = run_cypher_http(
+		"MATCH (t:Table) OPTIONAL MATCH (t)-[:HAS_COLUMN]->(c:Column) "
+		"WITH t, collect(CASE WHEN c IS NULL THEN null ELSE {id: c.id, name: c.name, "
+		"type: c.data_type, sample_values: c.sample_values} END) AS columns "
+		"RETURN t.id AS id, t.name AS name, t.ddl_summary AS ddl_summary, columns"
+	)
+	table_records = []
+	column_records = []
+	for table in tables:
+		table_metadata = {"name": table["name"], "description": table.get("ddl_summary"), "columns": table["columns"]}
+		table_records.append({"id": table["id"], "text": table_embedding_text(table_metadata)})
+		column_records.extend({
+			"id": column["id"], "text": column_embedding_text(table["name"], column),
+		} for column in table["columns"])
+	queries = run_cypher_http(
+		"MATCH (q:VerifiedQuery) RETURN q.id AS id, q.prompt AS prompt, q.sql AS sql"
+	)
+	query_records = [{
+		"id": query["id"], "text": verified_query_embedding_text(query["prompt"], query["sql"]),
+	} for query in queries]
+	for label, records in (("Table", table_records), ("Column", column_records), ("VerifiedQuery", query_records)):
+		save_embedding_properties(label, embedding_properties(label, records))
 
 
 def _upsert_foreign_key(db_name, table_name, foreign_key):
@@ -131,10 +182,13 @@ def build_graph(db_name, metadata):
 	except FileNotFoundError:
 		pass
 
+	_drop_stale_vector_indexes()
+	tables = metadata.get("tables", [])
+
 	# Create nodes before relationships so every endpoint exists.
 	_remove_stale_schema(db_name, metadata)
 	upsert_database(db_name)
-	for table in metadata.get("tables", []):
+	for table in tables:
 		upsert_table(db_name, table)
 		for column in table.get("columns", []):
 			upsert_column(db_name, table["name"], column)
@@ -147,8 +201,11 @@ def build_graph(db_name, metadata):
 	for table_name, foreign_key in foreign_keys:
 		_upsert_foreign_key(db_name, table_name, foreign_key)
 	create_schema_index()
+	_refresh_embeddings()
+	run_cypher_http("MATCH (n) WHERE n.embedding_model IS NOT NULL REMOVE n.embedding_model")
+	run_cypher_http("MATCH (:VerifiedQuery)-[r:TOUCHES]->() DELETE r")
+	create_vector_indexes()
 
-	tables = metadata.get("tables", [])
 	columns = sum(len(table.get("columns", [])) for table in tables)
 	return {
 		"tables_count": len(tables), "columns_count": columns,

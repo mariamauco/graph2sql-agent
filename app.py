@@ -12,6 +12,8 @@ from services.db_service import provide_working
 from services.graph.graph_build import refresh_graph_from_db
 from services.graph.graph_client import graph_elements
 
+GRAPH_CACHE_VERSION = f"3:{settings.embedding_dimensions}"
+
 
 def create_app() -> Flask:
     app = Flask(__name__)
@@ -45,7 +47,9 @@ def create_app() -> Flask:
 
         cache_path = settings.data_dir / "working" / f"{db_path.stem}_graph.json"
         if cache_path.is_file():
-            return jsonify({**json.loads(cache_path.read_text()), "cached": True})
+            cached_graph = json.loads(cache_path.read_text())
+            if cached_graph.get("graph_version") == GRAPH_CACHE_VERSION:
+                return jsonify({**cached_graph, "cached": True})
 
         try:
             metadata, summary = refresh_graph_from_db(db_path.stem, db_path)
@@ -55,7 +59,7 @@ def create_app() -> Flask:
         except RuntimeError as error:
             return jsonify({
                 "error": str(error),
-                "hint": "Check that Neo4j is running and reachable.",
+                "hint": "Check that Neo4j and the embedding service are configured and reachable.",
             }), 503
         except Exception as error:
             return jsonify({"error": f"Graph setup failed: {error}"}), 500
@@ -63,6 +67,7 @@ def create_app() -> Flask:
         result = {
             "status": "ready",
             "db_name": db_path.stem,
+            "graph_version": GRAPH_CACHE_VERSION,
             "nodes": nodes,
             "edges": edges,
             **summary,
@@ -100,7 +105,7 @@ def create_app() -> Flask:
         except sqlite3.Error as error:
             return jsonify({"error": f"SQLite query failed: {error}"}), 400
         except RuntimeError as error:
-            return jsonify({"error": str(error), "hint": "Check the configured LLM and Neo4j services."}), 503
+            return jsonify({"error": str(error), "hint": "Check the configured LLM, embedding, and Neo4j services."}), 503
 
     @app.post("/api/agent/edit")
     def edit():
@@ -114,7 +119,7 @@ def create_app() -> Flask:
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
         except RuntimeError as error:
-            return jsonify({"error": str(error), "hint": "Check the configured LLM and Neo4j services."}), 503
+            return jsonify({"error": str(error), "hint": "Check the configured LLM, embedding, and Neo4j services."}), 503
 
     @app.post("/api/agent/edit/accept")
     def accept_edit():
@@ -130,7 +135,7 @@ def create_app() -> Flask:
         except sqlite3.Error as error:
             return jsonify({"error": f"SQLite edit failed: {error}"}), 400
         except RuntimeError as error:
-            return jsonify({"error": str(error), "hint": "Check the configured LLM and Neo4j services."}), 503
+            return jsonify({"error": str(error), "hint": "Check the configured LLM, embedding, and Neo4j services."}), 503
 
     return app
 

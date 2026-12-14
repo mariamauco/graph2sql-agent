@@ -9,3 +9,4 @@ data/working/
 data/spider_databases/
 scripts/results/*
 !scripts/results/.gitkeep
+scripts/tests

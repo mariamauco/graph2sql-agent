@@ -28,6 +28,12 @@ class Settings:
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    embedding_api_key: str = os.getenv("EMBEDDING_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+    embedding_base_url: str = os.getenv("EMBEDDING_BASE_URL") or os.getenv(
+        "OPENAI_BASE_URL", "https://api.openai.com/v1"
+    )
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dimensions: int = int(os.getenv("EMBEDDING_DIMENSIONS", "1536"))
     anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "")
     anthropic_base_url: str = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")

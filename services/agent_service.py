@@ -19,7 +19,7 @@ from services.graph.graph_query import (
 
 # Hold the one proposed edit until it is accepted.
 _pending_edit = None
-USE_VERIFIED_QUERIES = True
+USE_VERIFIED_QUERIES = False
 
 
 def _client():
@@ -179,13 +179,16 @@ def _generate_sql(prompt, context, mode="qa", error=None, failed_sql=None, usage
     return _sql_from_response(content, mode)
 
 
-def synthesize_answer(prompt, rows, usage=None):
+def synthesize_answer(prompt, rows, usage=None, trace=None):
     # Summarize only the first 50 result rows to keep the answer prompt compact.
-    content = _chat([{"role": "user", "content": "\n".join([
+    messages = [{"role": "user", "content": "\n".join([
             "Answer the user's question using only these database results.",
             f"Question: {prompt}", f"Results: {json.dumps(rows[:50], default=str)}",
             "Be concise and do not invent values.",
-    ])}], usage)
+    ])}]
+    if trace is not None:
+        trace["prompt"] = messages
+    content = _chat(messages, usage)
     return content.strip()
 
 
@@ -201,31 +204,106 @@ def answer_question(db_name: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
     # Retrieve graph context before asking the model to generate SQL.
     started = time.perf_counter()
     usage = _token_usage()
+    flow = []
     db_path = settings.data_dir / (db_name if db_name.endswith(".sqlite") else f"{db_name}.sqlite")
+    phase_started = time.perf_counter()
     subgraph = get_subgraph(db_path.stem, prompt, USE_VERIFIED_QUERIES)
-    sql = _generate_sql(prompt, subgraph["prompt_context_str"], "qa", usage=usage)
+    flow.append({
+        "step": "graph_retrieval",
+        "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+    })
+    generation_trace = {}
+    phase_started = time.perf_counter()
+    sql = _generate_sql(
+        prompt, subgraph["prompt_context_str"], "qa", usage=usage, trace=generation_trace
+    )
+    flow.append({
+        "step": "generate_sql",
+        "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+    })
+    prompt_messages = [generation_trace["prompt"]]
     retried = False
+    phase_started = time.perf_counter()
     try:
         # Execute against the sandbox copy; retry once if SQLite rejects the SQL.
         rows = execute_read_sql(db_path, sql)
     except sqlite3.Error as error:
+        flow.append({
+            "step": "execute_sql", "status": "failed",
+            "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+        })
         retried = True
-        sql = _generate_sql(prompt, subgraph["prompt_context_str"], "qa", error, sql, usage)
+        repair_trace = {}
+        phase_started = time.perf_counter()
+        sql = _generate_sql(
+            prompt, subgraph["prompt_context_str"], "qa", error, sql,
+            usage=usage, trace=repair_trace,
+        )
+        flow.append({
+            "step": "repair_sql",
+            "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+        })
+        prompt_messages.append(repair_trace["prompt"])
+        phase_started = time.perf_counter()
         try:
             rows = execute_read_sql(db_path, sql)
         except sqlite3.Error as retry_error:
             retry_error.generated_sql = sql
             raise
+        flow.append({
+            "step": "execute_repaired_sql", "status": "completed",
+            "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+        })
+    else:
+        flow.append({
+            "step": "execute_sql", "status": "completed",
+            "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+        })
 
     # Store successful SQL as graph memory for later related questions.
-    touched = [table["id"] for table in subgraph["tables"] if table["name"].lower() in sql.lower()]
     if USE_VERIFIED_QUERIES:
-        save_verified_query(db_path.stem, prompt, sql, touched)
-    answer = synthesize_answer(prompt, rows, usage)
+        phase_started = time.perf_counter()
+        save_verified_query(db_path.stem, prompt, sql)
+        flow.append({
+            "step": "save_verified_query",
+            "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+        })
+    phase_started = time.perf_counter()
+    answer_trace = {}
+    answer = synthesize_answer(prompt, rows, usage, answer_trace)
+    flow.append({
+        "step": "synthesize_answer",
+        "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2),
+    })
     return {
         "answer": answer, "sql": sql, "rows": rows, "subgraph": subgraph,
-        "telemetry": {"total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
-                      "retried": retried, **usage},
+        "telemetry": {
+            "database": db_path.stem,
+            "question": prompt,
+            "flow": flow,
+            "retrieval": {
+                "mode": subgraph["retrieval_mode"],
+                "schema_table_count": subgraph["schema_table_count"],
+                "context_table_count": len(subgraph["tables"]),
+                "anchor_count": len(subgraph["anchor_tables"]),
+                "anchor_tables": subgraph["anchor_tables"],
+                "anchor_details": subgraph["anchor_details"],
+                "anchor_expansion_words": subgraph["anchor_expansion_words"],
+                "bridge_count": len(subgraph["bridge_tables"]),
+                "bridge_tables": subgraph["bridge_tables"],
+                "join_paths": subgraph["join_paths"],
+                "verified_query_count": len(subgraph["verified_queries"]),
+                "context_char_count": len(subgraph["prompt_context_str"]),
+            },
+            "sql_prompt_messages": prompt_messages,
+            "answer_prompt_messages": answer_trace["prompt"],
+            "llm_model": settings.llm_model,
+            "generated_sql": sql,
+            "returned_row_count": len(rows),
+            "retried": retried,
+            "total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            **usage,
+        },
     }
 
 
@@ -272,13 +350,12 @@ def apply_edit(db_name):
         add_semantic_join(db, plan["from_table"], plan["to_table"], plan["join_condition"], plan.get("description", ""))
         result.update(graph_updated=True, join_condition=plan["join_condition"])
     else:
-        # Database edits run on the working copy; structural changes also refresh Neo4j.
+        # Refresh sample values and row counts as well as schema metadata after an edit.
         result["rows_affected"] = execute_write_sql(db_path, plan["sql"])
-        if re.match(r"^\s*(ALTER|CREATE|DROP)\s+TABLE\b", plan["sql"], re.I):
-            try:
-                _, result["graph"] = refresh_graph_from_db(db, db_path)
-                result["graph_updated"] = True
-            except Exception as error:
-                result.update(status="applied_with_sync_error", graph_error=str(error))
+        try:
+            _, result["graph"] = refresh_graph_from_db(db, db_path)
+            result["graph_updated"] = True
+        except Exception as error:
+            result.update(status="applied_with_sync_error", graph_error=str(error))
     _pending_edit = None
     return result

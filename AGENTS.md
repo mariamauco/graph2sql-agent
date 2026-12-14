@@ -7,10 +7,10 @@ This document is the authoritative engineering guide for AI coding agents and de
 The repository has working graph-assisted QA and confirmation-based edit flows, plus a PHP/JavaScript frontend. Coverage and some planned features remain incomplete:
 
 - `services/graph/`: Neo4j HTTP access, graph construction and refresh, subgraph retrieval, aliases, and query memory are implemented; live integration coverage remains limited.
-- `services/agent_service.py`: QA, edit proposal generation, confirmation-based edit execution, semantic joins, and schema graph refresh are implemented; telemetry is limited to elapsed time and retry status for QA.
+- `services/agent_service.py`: QA, edit proposal generation, confirmation-based edit execution, semantic joins, schema graph refresh, and detailed QA flow telemetry are implemented.
 - `app.py`: database listing, health, graph setup, working-copy reset, QA, edit proposal, and edit acceptance endpoints are implemented.
 - `frontend/`: database selection, graph build and reset, graph rendering, QA chat, and edit proposal/acceptance UI are implemented. There is no discard endpoint; the UI exposes acceptance for a pending proposal.
-- `scripts/run_benchmarks.py`: benchmark modes and evaluation metrics are not implemented.
+- `scripts/run_benchmarks.py`: benchmark modes report accuracy, token use, latency, and detailed Test C flow/retrieval traces.
 - `scripts/tests/`: includes graph QA exploration and a college_1 edit-flow check; live Neo4j and LLM services are needed to run them.
 
 ---
@@ -26,10 +26,10 @@ Whenever you implement or modify `db_service.py`, `graph_build.py`, `graph_query
    - Once anchor `:Table` nodes are matched from a user prompt, Neo4j runs Cypher `allShortestPaths` between those anchor tables (up to `k=5` matched tables) to automatically discover intermediate junction tables and outputs an **explicit, pre-verified `JOIN` path string** (e.g., `artists.id = albums.artist_id -> albums.id = tracks.album_id`).
 2. **Safe Metadata & Distinct Value Profiling on `:Column` Nodes:**
    - During graph setup, the schema extractor inspects low-cardinality text/categorical columns ($\text{COUNT(DISTINCT col)} \le 10$) that do not match sensitive column names (e.g., `password`, `ssn`, `email`, `phone`, `secret`) and stores safe values in the `sample_values` property on `:Column` nodes in Neo4j.
-3. **Full-Text Indexing + Semantic Aliasing:**
-   - During setup, Neo4j builds a Full-Text Index (`schema_index`) across `Table` and `Column` nodes indexing `[n.name, n.aliases, n.sample_values]`. Normalized table/column aliases (e.g., snake_case split into words and domain synonyms) allow prompts like `"staff"` to match `emp_mstr_tbl`.
+3. **Hybrid Retrieval + Semantic Aliasing:**
+   - During setup, Neo4j builds cosine vector indexes for `Table`, `Column`, and `VerifiedQuery` embeddings, plus a Full-Text Index (`schema_index`) across `Table` and `Column` nodes. Reciprocal-rank fusion combines semantic and lexical matches; normalized aliases allow prompts like `"staff"` to match `emp_mstr_tbl`.
 4. **Persistent Episodic Memory in Neo4j:**
-   - **In QA Mode:** When a generated SQL query executes without error, persist a `(:VerifiedQuery {prompt, sql, created_at})-[:TOUCHES]->(:Table)` node in Neo4j. Subsequent queries touching those same `:Table` nodes retrieve 1–2 verified queries as few-shot examples.
+   - **In QA Mode:** When a generated SQL query executes without error, persist an embedded `:VerifiedQuery` node in Neo4j. Subsequent queries retrieve up to two same-database verified queries by vector similarity as few-shot examples.
    - **In Edit Mode:** When a user clarifies an implicit relationship missing from `PRAGMA foreign_key_list` or modifies schema structure, persist a `(:Table)-[:SEMANTIC_JOIN {join_condition, description}]->(:Table)` edge in Neo4j so the agent permanently remembers it across restarts.
 5. **Safe Database & Graph Mutation (Edit Mode):**
    - Unlike stateless chat interfaces, this agent executes supported DML (`INSERT`, `UPDATE`, `DELETE`) and table DDL (`ALTER TABLE`, `CREATE TABLE`, `DROP TABLE`) against a sandboxed working copy and synchronizes structural changes to Neo4j.
@@ -38,7 +38,7 @@ Whenever you implement or modify `db_service.py`, `graph_build.py`, `graph_query
 
 ## 2. System Architecture
 
-All backend logic runs in a **single Python Flask server (`app.py`)** that communicates with local SQLite databases (or optional remote SQLAlchemy URIs), a Neo4j 5.x container over its **HTTP Query API v2**, and a configurable LLM provider.
+All backend logic runs in a **single Python Flask server (`app.py`)** that communicates with local SQLite databases (or optional remote SQLAlchemy URIs), Neo4j 2026.11 over its **HTTP Query API v2**, and configurable LLM and embedding providers.
 
 ```text
 +-------------------------------------------------------------------------+
@@ -68,7 +68,7 @@ All backend logic runs in a **single Python Flask server (`app.py`)** that commu
                    | `/db/neo4j/query/v2`              | `/v1/chat/completions`
                    v                                   v
 +------------------------------------+   +--------------------------------+
-|   Neo4j 5.x (Docker or AuraDB)     |   |   LLM Engine (Configurable)    |
+|   Neo4j 2026.11 (Docker)            |   |   LLM Engine (Configurable)    |
 |   - Port 7474 (HTTP Query API v2)  |   |   - Default: OpenAI-compatible |
 |   - Persistent Graph & Query Cache |   |     Luna (`gpt-6-luna`)            |
 +------------------------------------+   +--------------------------------+
@@ -84,7 +84,7 @@ Maintain this flat, modular project structure:
 .
 ├── AGENTS.md                  # Instructions for AI coding agents
 ├── plan.md                    # Architectural plan and motivation
-├── docker-compose.yml         # Runs neo4j:5-community exposing HTTP port 7474
+├── docker-compose.yml         # Runs Neo4j 2026.11 exposing HTTP port 7474
 ├── Dockerfile.agent           # sets up and runs flask app
 ├── .env.example               # Template environment variables
 ├── requirements.txt           # Python dependencies
@@ -130,7 +130,7 @@ Maintain this flat, modular project structure:
 - **Run Flask Server:** `python app.py` (listens on `http://localhost:5000`)
 - **Run graph QA exploration:** `python scripts/tests/test_graph_query.py --index 0`
 - **Run edit-flow check:** `python scripts/tests/test_graph_edit.py` (uses `college_1.sqlite`; requires the configured LLM and live Neo4j services)
-- **Run Benchmarks (A/B/C):** `python scripts/run_benchmarks.py --db concert_singer --limit 50`
+- **Run Test C anchor comparison:** `python scripts/run_benchmarks.py --n 200 --testmode test_c --anchor-k 2`, then rerun with `--anchor-k 3`.
 
 ---
 
@@ -173,27 +173,27 @@ Maintain this flat, modular project structure:
 2. **Neo4j Graph Schema:**
    - **Nodes:**
      - `(:Database {name})`
-     - `(:Table {id, db_name, name, aliases, row_count, ddl_summary})` where `id = f"{db_name}.{table_name}"`
-     - `(:Column {id, db_name, table_name, name, data_type, is_pk, is_nullable, sample_values, aliases, date_format})` where `id = f"{db_name}.{table_name}.{col_name}"`
-     - `(:VerifiedQuery {id, db_name, prompt, sql, created_at})`
+     - `(:Table {id, db_name, name, aliases, row_count, ddl_summary, embedding, embedding_source_hash})` where `id = f"{db_name}.{table_name}"`
+     - `(:Column {id, db_name, table_name, name, data_type, is_pk, is_nullable, sample_values, aliases, date_format, embedding, embedding_source_hash})` where `id = f"{db_name}.{table_name}.{col_name}"`
+     - `(:VerifiedQuery {id, db_name, prompt, sql, created_at, embedding, embedding_source_hash})`
    - **Relationships:**
      - `(:Database)-[:HAS_TABLE]->(:Table)`
      - `(:Table)-[:HAS_COLUMN]->(:Column)`
      - `(:Column)-[:FOREIGN_KEY {from_col, to_col}]->(:Column)`
      - `(:Table)-[:REFERENCES_TABLE {join_condition}]->(:Table)` *(Table-level shortcut edge with explicit join condition string like `"singer_in_concert.singer_id = singer.singer_id"`)*
      - `(:Table)-[:SEMANTIC_JOIN {join_condition, description, created_by}]->(:Table)` *(Created in Edit Mode)*
-     - `(:VerifiedQuery)-[:TOUCHES]->(:Table)`
-3. **Full-Text Index Creation:**
-   - During setup, ensure the full-text index exists:
+3. **Search Index Creation:**
+   - During setup, ensure the full-text index exists and create dimension-specific cosine vector indexes for `Table`, `Column`, and `VerifiedQuery`. Store `embedding` and `embedding_source_hash`; the embedding model is fixed to `text-embedding-3-small`. Embeddings use the OpenAI-compatible API configured by `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, and `EMBEDDING_DIMENSIONS`.
      ```cypher
      CREATE FULLTEXT INDEX schema_index IF NOT EXISTS
      FOR (n:Table|Column) ON EACH [n.name, n.aliases, n.sample_values]
      ```
-4. **Subgraph Extraction Pipeline (`get_subgraph(db_name, prompt, k=5)`):**
-   - **Step A (Anchor Discovery):** Tokenize `prompt` (removing stop words and escaping Lucene special characters) and query `db.index.fulltext.queryNodes("schema_index", $search_query)` filtered by `node.db_name = $db_name`. Map any matched `:Column` to its parent `:Table` and collect the top-$k$ anchor `:Table` nodes. Fallback to returning all tables in `db_name` if the database has $\le 5$ tables or if full-text search returns 0 hits.
-   - **Step B (Shortest-Path Join Expansion):** Run Cypher `allShortestPaths` between anchor table pairs across `[:REFERENCES_TABLE|SEMANTIC_JOIN*..3]`. Include every table ID on each returned path in the table-context lookup, so intermediate bridge tables and their columns appear in `subgraph["tables"]`; retain explicit relationship join conditions in `subgraph["join_paths"]`.
-   - **Step C (Context Assembly):** Fetch all `:Column` nodes for the resulting tables (including `sample_values` and `is_pk`) and up to 2 `:VerifiedQuery` nodes connected via `[:TOUCHES]`. Return a structured dictionary containing:
+4. **Subgraph Extraction Pipeline (`get_subgraph(db_name, prompt, use_verified_queries=True, anchor_k=5)`):**
+   - **Step A (Anchor Discovery):** For larger schemas, retrieve table and column candidates through filtered cosine vector search and `schema_index` full-text search. Fuse independently ranked results with reciprocal rank fusion, map column hits to their parent tables, and keep the top `anchor_k` anchors. Use all tables when the database has $\le 5$ tables; if a larger graph has no indexed candidates, return a setup error instead of all tables.
+   - **Step B (Shortest-Path Join Expansion):** Run Cypher `allShortestPaths` between anchor table pairs across `[:REFERENCES_TABLE|SEMANTIC_JOIN*]`, with no fixed hop limit. Include every table ID on each returned path as a bridge table in the context; retain explicit join conditions in `subgraph["join_paths"]`.
+   - **Step C (Context Assembly):** Fetch all `:Column` nodes for the resulting tables (including `sample_values` and `is_pk`) and up to 2 same-database `:VerifiedQuery` nodes retrieved by vector similarity. Return a structured dictionary containing:
      - `tables`: List of table dicts with columns and sample values.
+     - `anchor_tables` and `bridge_tables`: Names selected by retrieval and shortest-path expansion.
      - `join_paths`: List of explicit join condition strings (`"tableA.col = tableB.col"`).
      - `verified_queries`: Few-shot `prompt -> sql` examples.
      - `prompt_context_str`: A compact, LLM-ready formatted string of the subgraph.
@@ -205,23 +205,23 @@ Maintain this flat, modular project structure:
 
 1. **Unified LLM Client:**
    - Use the `openai` Python SDK configured via `config.py`. The default provider is OpenAI-compatible Luna (`LLM_MODEL=gpt-6-luna`); omit `temperature` because Luna only supports its default value.
-   - QA telemetry reports total latency, retry status, and aggregated prompt/completion/total tokens from its model calls. Edit proposal telemetry reports the same token totals. Counts depend on the configured provider returning usage data; LangSmith tracing is not used.
+   - QA telemetry reports the user question, model prompts, graph retrieval mode, anchors, bridges, join paths, flow timings, retry status, and token totals. Edit proposal telemetry reports token totals. Counts depend on the configured provider returning usage data; LangSmith tracing is not used.
 2. **Flow 1: Setup (`POST /api/setup`):**
    - Resolve the source SQLite file, call `graph_build.refresh_graph_from_db(db_name, db_path)` to read the working copy and synchronize Neo4j, then return graph elements and a schema summary. A cached graph artifact may be returned when present.
 3. **Flow 2: QA Mode (`POST /api/agent/qa`):**
    - `prompt` $\rightarrow$ `subgraph = graph_query.get_subgraph(db_name, prompt)` $\rightarrow$ LLM generates a single SQLite `SELECT` query using `subgraph.prompt_context_str` $\rightarrow$ `db_service.execute_read_sql(db_path, sql)` against the working copy.
    - **Self-Correction Retry:** If SQLite raises an `OperationalError` (e.g., `no such column` or syntax error), feed the failed SQL + SQLite error message + `subgraph.prompt_context_str` back to the LLM once to repair the query.
-   - **Memory Persistence:** If execution succeeds, call `graph_query.save_verified_query(db_name, prompt, sql, touched_tables)`.
+   - **Memory Persistence:** If execution succeeds, call `graph_query.save_verified_query(db_name, prompt, sql)`.
    - **Final Answer Construction:** Pass the user prompt + returned SQL rows (truncated to 50 rows max for prompt safety) to the LLM to synthesize a concise natural language answer; do not pass the SQL or graph context.
 4. **Flow 3: Edit Mode (`POST /api/agent/edit` and `/api/agent/edit/accept`):**
    - `run_edit_flow()` calls `graph_query.get_subgraph()`, asks the LLM for one SQL edit or semantic-join plan, explains the plan, and keeps the single pending plan in process memory. It does not mutate the database or graph.
-   - On explicit acceptance, `apply_edit()` executes `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`, `CREATE TABLE`, or `DROP TABLE` on the working copy. DML reports affected rows. DDL calls `refresh_graph_from_db()` to re-extract metadata and reconcile Neo4j.
+   - On explicit acceptance, `apply_edit()` executes `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`, `CREATE TABLE`, or `DROP TABLE` on the working copy, then refreshes schema metadata, row counts, safe samples, and changed embeddings in Neo4j.
    - For a semantic-join plan, call `graph_query.add_semantic_join()`.
    - Return the SQL or relationship, rows affected, summary, and graph synchronization status.
 ---
 
 ### 5.4 Frontend
-**Implementation status: IMPLEMENTED for the current workbench flows.** The PHP/Apache frontend supports database selection, graph build/reset, QA, and edit proposal/acceptance. It does not provide telemetry views or a proposal discard endpoint.
+**Implementation status: IMPLEMENTED for the current workbench flows.** The PHP/Apache frontend supports database selection, graph build/reset, QA, edit proposal/acceptance, and expandable JSON QA telemetry. There is no proposal discard endpoint.
 
 1. **Stack:** Use PHP served by Apache with HTML, CSS, and browser JavaScript. Do not introduce React, TypeScript, Node.js services, or a frontend build pipeline.
 2. **Files:** Keep the browser UI in `frontend/index.php`, browser behavior and graph rendering in `frontend/utils.js`, and styles in `frontend/style.css`. Keep backend proxying in `frontend/api.php`.
@@ -349,7 +349,7 @@ The benchmark script evaluates three modes across Spider benchmark questions and
 
 - **`test_a` (Baseline Raw Schema):** No Neo4j calls. Dumps the entire database DDL (`CREATE TABLE ...` for every table in the database) directly into the LLM prompt.
 - **`test_b` (DB-Only Agent):** No Neo4j graph. The agent first calls a `list_tables` / `describe_tables` inspection step against SQLite before generating SQL.
-- **`test_c` (Neo4j Graph-Assisted Agent):** Full pipeline using `graph_query.get_subgraph()` with Full-Text search, `allShortestPaths` join chains, column distinct value samples, and `:VerifiedQuery` few-shot memory.
+- **`test_c` (Neo4j Graph-Assisted Agent):** Full pipeline using `graph_query.get_subgraph()` with hybrid vector/full-text anchors, `allShortestPaths` bridge discovery, column distinct value samples, and vector-retrieved `:VerifiedQuery` memory. `scripts/results/test_c_traces-*.json` records prompts, anchor evidence, bridges, flow timings, SQL, accuracy, and token usage; `TEST_C_VERSION` invalidates older retrieval results.
 
 **Execution Accuracy (EX) Rule:** Compare unordered result sets on the same `.sqlite` database. For a gold query that groups rows and uses `ORDER BY COUNT(*) LIMIT 1`, treat all groups tied for the best count as acceptable, since SQLite may return any one of them without a tie-breaker.
 

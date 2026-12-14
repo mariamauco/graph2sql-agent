@@ -6,13 +6,18 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+SENSITIVE_COLUMN = re.compile(r"password|secret|token|ssn|email|phone|address", re.I)
+
+
+def is_sensitive_column(name):
+    return bool(SENSITIVE_COLUMN.search(name))
+
 
 def extract_schema(db_path):
     """Extract tables, columns, keys, row counts, and safe text samples."""
     def quote(identifier):
         return '"' + identifier.replace('"', '""') + '"'
 
-    sensitive = re.compile(r"password|secret|token|ssn|email|phone|address", re.I)
     tables = []
 
     # Read SQLite's user tables first, then collect each table's details below.
@@ -55,7 +60,7 @@ def extract_schema(db_path):
                             column_data["date_format"] = "YYYY-MM-DD" + (" HH:MM:SS" if len(sample) > 10 else "")
                             break
                 # Keep small, non-sensitive text domains available to the LLM.
-                if data_type.startswith(("TEXT", "VARCHAR", "CHAR")) and not sensitive.search(column_name):
+                if data_type.startswith(("TEXT", "VARCHAR", "CHAR")) and not is_sensitive_column(column_name):
                     values = connection.execute(
                         f"SELECT DISTINCT {quote(column_name)} AS value "
                         f"FROM {table_sql_name} "

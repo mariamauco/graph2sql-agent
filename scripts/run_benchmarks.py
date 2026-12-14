@@ -16,7 +16,8 @@ sys.path.insert(0, str(ROOT))
 
 from config import settings
 from services.agent_service import USE_VERIFIED_QUERIES, _complete, _generate_sql, _sql_from_response, _token_usage
-from services.graph.graph_build import refresh_graph_from_db
+from services.db_service import extract_schema
+from services.graph.graph_build import build_graph
 from services.graph.graph_query import get_subgraph, save_verified_query
 from services.graph.graph_client import run_cypher_http
 
@@ -28,17 +29,19 @@ CSV_FILE = RESULTS_DIR / f"benchmarks-{VQ_SUFFIX}.csv"
 TEST_B_TRACE_FILE = RESULTS_DIR / f"test_b_traces-{VQ_SUFFIX}.json"
 TEST_C_TRACE_FILE = RESULTS_DIR / f"test_c_traces-{VQ_SUFFIX}.json"
 SCORING_VERSION = 2
+TEST_C_VERSION = 12
 FIELDS = [
     "testmode", "status", "queryid", "db_id", "query", "question",
     "question_toks_length", "query_toks_length", "latency_ms",
-    "prompt_tokens", "completion_tokens", "total_tokens", "accuracy",
+    "prompt_tokens", "completion_tokens", "total_tokens", "accuracy", "anchor_k",
     "generated_sql", "graph_tables_count", "test_c_version", "scoring_version", "error",
 ]
 
 
 def _key(row):
-    """Identify a saved result by mode and Spider record index."""
-    return row.get("testmode"), str(row.get("queryid"))
+    """Identify results by mode, query, and Test C anchor count."""
+    anchor_k = str(row["anchor_k"]) if row.get("testmode") == "test_c" and row.get("anchor_k") else None
+    return row.get("testmode"), str(row.get("queryid")), anchor_k
 
 
 def _load_results():
@@ -73,7 +76,7 @@ def _save_trace(path, trace):
     """Save one trace per query, replacing an earlier attempt."""
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     traces = json.loads(path.read_text()) if path.exists() and path.stat().st_size else []
-    traces = [row for row in traces if row["queryid"] != trace["queryid"]]
+    traces = [row for row in traces if (row["queryid"], row.get("anchor_k")) != (trace["queryid"], trace.get("anchor_k"))]
     traces.append(trace)
     path.write_text(json.dumps(traces, indent=2, default=str))
 
@@ -132,10 +135,17 @@ def _missing_database_row(query_id, example, error, testmode):
     }
 
 
-def _execute(db_path, sql):
+def _execute(db_path, sql, tables_read=None):
     """Run one SQL statement and return its rows for result comparison."""
     with sqlite3.connect(db_path) as connection:
         connection.execute("PRAGMA query_only = ON")
+        if tables_read is not None:
+            def record_read(action, table, column, database, source):
+                if action == sqlite3.SQLITE_READ and database == "main":
+                    tables_read.add(table)
+                return sqlite3.SQLITE_OK
+
+            connection.set_authorizer(record_read)
         return connection.execute(sql).fetchall()
 
 
@@ -343,49 +353,107 @@ def test_b(query_id, example, db_path):
     }
 
 
-def test_c(query_id, example, db_path):
-    """Generate from graph context, execute, and save the successful query as memory."""
+def test_c(query_id, example, db_path, anchor_k=2):
+    """Generate from graph context and embed verified SQL saved as query memory."""
     started = time.perf_counter()
     usage = _token_usage()
     graph_name = f"benchmark_{db_path.stem}"
-    trace = {"queryid": query_id, "db_id": example["db_id"], "question": example["question"], "events": []}
+    trace = {"queryid": query_id, "anchor_k": anchor_k, "db_id": example["db_id"], "question": example["question"], "events": []}
+    flow = []
     try:
-        subgraph = get_subgraph(graph_name, example["question"], USE_VERIFIED_QUERIES)
+        phase_started = time.perf_counter()
+        subgraph = get_subgraph(graph_name, example["question"], USE_VERIFIED_QUERIES, anchor_k)
+        flow.append({"step": "graph_retrieval", "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2)})
         trace["tables"] = [table["name"] for table in subgraph["tables"]]
+        trace["anchor_tables"] = subgraph["anchor_tables"]
+        trace["anchor_details"] = subgraph["anchor_details"]
+        trace["anchor_expansion_words"] = subgraph["anchor_expansion_words"]
+        trace["bridge_tables"] = subgraph["bridge_tables"]
         trace["join_paths"] = subgraph["join_paths"]
+        phase_started = time.perf_counter()
         sql = _generate_sql(
             example["question"], subgraph["prompt_context_str"], "qa", usage=usage, trace=trace
         )
+        flow.append({"step": "generate_sql", "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2)})
     except Exception as exc:
         trace["events"].append({"type": "generation_error", "error": str(exc)})
+        trace["telemetry"] = {
+            "question": example["question"], "flow": flow,
+            "total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            **usage,
+        }
         _save_trace(TEST_C_TRACE_FILE, trace)
         raise
     trace["events"].append({"type": "generated_sql", "sql": sql})
     error = ""
+    phase_started = time.perf_counter()
     try:
         predicted_rows = _execute(db_path, sql)
         predicted = set(predicted_rows)
         trace["events"].append({"type": "execution_result", "row_count": len(predicted_rows), "rows": predicted_rows[:100]})
+        flow.append({"step": "execute_sql", "status": "completed", "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2)})
     except sqlite3.Error as exc:
         predicted, error = set(), str(exc)
         trace["events"].append({"type": "execution_error", "error": error})
+        flow.append({"step": "execute_sql", "status": "failed", "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2)})
+    phase_started = time.perf_counter()
+    gold_tables = set()
     try:
-        expected_rows = _execute(db_path, example["query"])
+        expected_rows = _execute(db_path, example["query"], gold_tables)
         expected = set(expected_rows)
         accuracy = 0.0 if error else _execution_accuracy(db_path, predicted, expected, example["query"])
     except sqlite3.Error as exc:
         accuracy, error = 0.0, error or f"Gold SQL failed: {exc}"
         expected_rows = []
+    flow.append({"step": "score_result", "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2)})
     trace["gold_sql"] = example["query"]
     trace["expected_rows"] = expected_rows[:100]
     trace["accuracy"] = accuracy
-    _save_trace(TEST_C_TRACE_FILE, trace)
+    retrieved_tables = {table.lower() for table in trace.get("tables", [])}
+    gold_tables = {table.lower() for table in gold_tables}
+    table_coverage = {
+        "gold_tables": sorted(gold_tables),
+        "retrieved_tables": sorted(retrieved_tables),
+        "missing_gold_tables": sorted(gold_tables - retrieved_tables),
+        "extra_retrieved_tables": sorted(retrieved_tables - gold_tables),
+        "recall": len(gold_tables & retrieved_tables) / len(gold_tables) if gold_tables else 1.0,
+    }
+    trace["table_coverage"] = table_coverage
     if accuracy and USE_VERIFIED_QUERIES:
-        touched = [table["id"] for table in subgraph["tables"] if table["name"].lower() in sql.lower()]
-        save_verified_query(graph_name, example["question"], sql, touched)
+        phase_started = time.perf_counter()
+        save_verified_query(graph_name, example["question"], sql)
+        flow.append({"step": "save_verified_query", "duration_ms": round((time.perf_counter() - phase_started) * 1000, 2)})
+
+    trace["telemetry"] = {
+        "database": graph_name,
+        "question": example["question"],
+        "flow": flow,
+        "retrieval": {
+            "mode": subgraph["retrieval_mode"],
+            "schema_table_count": subgraph["schema_table_count"],
+            "context_table_count": len(subgraph["tables"]),
+            "anchor_tables": subgraph["anchor_tables"],
+            "anchor_details": subgraph["anchor_details"],
+            "anchor_expansion_words": subgraph["anchor_expansion_words"],
+            "bridge_tables": subgraph["bridge_tables"],
+            "join_paths": subgraph["join_paths"],
+            "verified_query_count": len(subgraph["verified_queries"]),
+            "context_char_count": len(subgraph["prompt_context_str"]),
+        },
+        "table_coverage": table_coverage,
+        "sql_prompt_messages": trace.get("prompt", []),
+        "generated_sql": sql,
+        "returned_row_count": len(predicted),
+        "retry_count": 0,
+        "accuracy": accuracy,
+        "llm_model": settings.llm_model,
+        "total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        **usage,
+    }
+    _save_trace(TEST_C_TRACE_FILE, trace)
 
     return {
-        "testmode": "test_c", "status": "completed", "queryid": query_id,
+        "testmode": "test_c", "status": "completed", "queryid": query_id, "anchor_k": anchor_k,
         "db_id": example["db_id"], "query": example["query"],
         "question": example["question"],
         "question_toks_length": len(example.get("question_toks") or []),
@@ -396,17 +464,19 @@ def test_c(query_id, example, db_path):
     }
 
 
-def evaluate(n, testmode="test_a"):
+def evaluate(n, testmode="test_a", anchor_k=2):
     """Run a benchmark mode over the first n Spider examples, resuming saved rows."""
     # Existing results are retained, and completed query IDs count toward n.
     examples = json.loads(TRAIN_FILE.read_text())
     rows = _load_results()
     completed = {
         _key(row) for row in rows
-        if row.get("status") != "missing_database"
+        if row.get("status") == "completed"
         and str(row.get("scoring_version")) == str(SCORING_VERSION)
         and (testmode != "test_c" or (
-            row.get("test_c_version") == 5 and row.get("graph_tables_count")
+            str(row.get("test_c_version")) == str(TEST_C_VERSION)
+            and str(row.get("anchor_k")) == str(anchor_k)
+            and row.get("graph_tables_count")
         ))
     }
     copied = set()
@@ -418,7 +488,7 @@ def evaluate(n, testmode="test_a"):
         # Limit by dataset position, so skipped results do not extend the run.
         if query_id >= n:
             break
-        key = (testmode, str(query_id))
+        key = (testmode, str(query_id), str(anchor_k) if testmode == "test_c" else None)
         if key in completed:
             print(f"skip query {query_id}")
             continue
@@ -434,16 +504,17 @@ def evaluate(n, testmode="test_a"):
                     flush_memory(f"benchmark_{example['db_id']}")
                     memory_flushed.add(example["db_id"])
                 if testmode == "test_c" and example["db_id"] not in graph_table_counts:
-                    _, graph = refresh_graph_from_db(f"benchmark_{example['db_id']}", working_db)
+                    graph_name = f"benchmark_{example['db_id']}"
+                    graph = build_graph(graph_name, extract_schema(working_db))
                     if not graph["tables_count"]:
                         raise RuntimeError(f"No tables found while building graph for {example['db_id']}")
                     graph_table_counts[example["db_id"]] = graph["tables_count"]
-                row = run_test(query_id, example, working_db)
+                row = test_c(query_id, example, working_db, anchor_k) if testmode == "test_c" else run_test(query_id, example, working_db)
             except Exception as error:
                 if testmode != "test_c":
                     raise
                 row = {
-                    "testmode": testmode, "status": "error", "queryid": query_id,
+                    "testmode": testmode, "status": "error", "queryid": query_id, "anchor_k": anchor_k,
                     "db_id": example["db_id"], "query": example["query"],
                     "question": example["question"],
                     "question_toks_length": len(example.get("question_toks") or []),
@@ -452,9 +523,10 @@ def evaluate(n, testmode="test_a"):
                     "total_tokens": None, "accuracy": 0.0,
                     "generated_sql": getattr(error, "generated_sql", ""), "error": str(error),
                 }
-            if testmode == "test_c":
-                row["graph_tables_count"] = graph_table_counts.get(example["db_id"])
-                row["test_c_version"] = 5
+        if testmode == "test_c":
+            row["graph_tables_count"] = graph_table_counts.get(example["db_id"])
+            row["test_c_version"] = TEST_C_VERSION
+            row["anchor_k"] = anchor_k
 
         # Replace any earlier missing marker if the row is retried after data is added.
         row["scoring_version"] = SCORING_VERSION
@@ -473,8 +545,9 @@ def main():
     parser = argparse.ArgumentParser(description="Run a Spider benchmark mode")
     parser.add_argument("--n", type=int, required=True, help="number of initial train_spider queries to process")
     parser.add_argument("--testmode", choices=("test_a", "test_b", "test_c"), default="test_a")
+    parser.add_argument("--anchor-k", type=int, choices=(2, 3), default=2, help="Test C base anchor count")
     args = parser.parse_args()
-    evaluate(args.n, args.testmode)
+    evaluate(args.n, args.testmode, args.anchor_k)
 
 
 if __name__ == "__main__":

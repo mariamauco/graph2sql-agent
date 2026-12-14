@@ -13,7 +13,7 @@
     <header>
       <p class="eyebrow">Knowledge graph workbench</p>
       <h1>Graph2SQL Agent</h1>
-      <p class="lede">Explore a database through natural language, with the schema graph close at hand.</p>
+      <p class="lede">Explore a database through natural language.</p>
     </header>
 
     <section class="panel">
